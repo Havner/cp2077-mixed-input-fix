@@ -242,8 +242,8 @@ also ship `input/<Mod>.xml`, which goes to `<game>/r6/input/` and needs
   Either way, a Steam Input / Deckhand back button mapped to that key works
   too, and the scanner comes on as soon as it is pressed (the XMLs drop its
   short hold delay). Not inert without the pin: quick melee acts on press for
-  everyone. It replaces several vanilla quick melee and Frenzy methods, so it
-  must be re-checked for each game patch.
+  everyone. It replaces several vanilla quick melee, reload and Frenzy
+  methods, so it must be re-checked for each game patch.
 
 MixedInputInhibitOnPhotoMode and MixedInputVehicleControllerFpsKbm are also
 meant as examples of the script API.

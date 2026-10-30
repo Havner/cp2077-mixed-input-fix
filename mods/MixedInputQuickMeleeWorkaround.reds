@@ -1,4 +1,4 @@
-// MixedInputQuickMeleeWorkaround 0.1 - EXPERIMENTAL, optional companion mod for MixedInputFix.
+// MixedInputQuickMeleeWorkaround 0.2 - EXPERIMENTAL, optional companion mod for MixedInputFix.
 //
 // Quick melee, and the dual-pistol Valentino's Frenzy that 2.5 put on the same
 // button, react to the PRESS of the button instead of a native tap, so they
@@ -36,9 +36,17 @@
 // the button attacks once, like a tap did. Which of the two a press starts is
 // still vanilla's call (CanQuickMelee / CanStartValentinosFrenzy).
 //
-// Not replaced: NoAmmoDecisions.ExitCondition (weaponTransitions.swift:1632)
-// also checks the tap, but quick melee with an empty magazine works without
-// it in testing.
+// Quick melee can also interrupt an empty weapon's auto-reload and a running
+// reload. Those states check the button natively too (weaponTransitions.swift):
+//
+//   NoAmmoDecisions.ExitCondition   IsActionJustTapped('QuickMelee')   :1632
+//   NoAmmoDecisions.ToReload        IsActionJustPressed('QuickMelee')  :1659
+//   ReloadDecisions.ExitCondition   IsActionJustPressed('QuickMelee')  :1776
+//
+// Native JustPressed is no good either: with the action stuck at 1 under the
+// flood it is false for every press after the first. Neither class listens for
+// QuickMelee, so both get a listener, and the checks take the press the same
+// way.
 //
 // Needs one of the two companion MixedInputQuickMeleeWorkaround.xml variants
 // in r6/input/ (merged by input_loader). Both cut the scanner's 0.1 s hold
@@ -148,6 +156,127 @@ protected cb func OnAction(action: ListenerAction, consumer: ListenerActionConsu
     return false;
   };
   return wrappedMethod(action, consumer);
+}
+
+// ---- Quick melee out of the noAmmo state ----
+
+@addField(NoAmmoDecisions) private let m_miqmPressFrame: Uint64;
+
+// weaponTransitions.swift:1596. Vanilla only listens for the ammo count.
+@wrapMethod(NoAmmoDecisions)
+protected final func OnAttach(const stateContext: ref<StateContext>, const scriptInterface: ref<StateGameScriptInterface>) -> Void {
+  wrappedMethod(stateContext, scriptInterface);
+  scriptInterface.executionOwner.RegisterInputListener(this, n"QuickMelee");
+}
+
+@wrapMethod(NoAmmoDecisions)
+protected final func OnDetach(const stateContext: ref<StateContext>, const scriptInterface: ref<StateGameScriptInterface>) -> Void {
+  scriptInterface.executionOwner.UnregisterInputListener(this);
+  wrappedMethod(stateContext, scriptInterface);
+}
+
+@addMethod(NoAmmoDecisions)
+protected cb func OnAction(action: ListenerAction, consumer: ListenerActionConsumer) -> Bool {
+  if ListenerAction.IsButtonJustPressed(action) {
+    this.m_miqmPressFrame = GameInstance.GetFrameNumber(GetGameInstance());
+  };
+  return false;
+}
+
+// :1631. Tap swapped for the press recorded above.
+@replaceMethod(NoAmmoDecisions)
+protected final const func ExitCondition(const stateContext: ref<StateContext>, const scriptInterface: ref<StateGameScriptInterface>) -> Bool {
+  if MixedInputQuickMelee_IsFresh(scriptInterface.GetGame(), this.m_miqmPressFrame) && this.CanQuickMelee(stateContext, scriptInterface) {
+    return true;
+  };
+  if !this.GetWeaponObject(scriptInterface).IsMagazineEmpty() || !WeaponObject.CanReload(this.GetWeaponObject(scriptInterface)) {
+    return false;
+  };
+  return true;
+}
+
+// :1641. JustPressed swapped for the press recorded above.
+@replaceMethod(NoAmmoDecisions)
+protected final const func ToReload(const stateContext: ref<StateContext>, const scriptInterface: ref<StateGameScriptInterface>) -> Bool {
+  let shootState: Int32 = scriptInterface.localBlackboard.GetInt(GetAllBlackboardDefs().PlayerStateMachine.ShootState);
+  let weaponObject: ref<WeaponObject> = this.GetWeaponObject(scriptInterface);
+  if !WeaponObject.CanReload(weaponObject) {
+    return false;
+  };
+  if shootState == 4 || shootState == 5 || shootState == 6 {
+    return false;
+  };
+  if !scriptInterface.HasStatFlag(gamedataStatType.CanWeaponReloadWhileSprinting) && scriptInterface.localBlackboard.GetInt(GetAllBlackboardDefs().PlayerStateMachine.Locomotion) == 2 {
+    return false;
+  };
+  if !scriptInterface.HasStatFlag(gamedataStatType.CanWeaponReloadWhileVaulting) && stateContext.IsStateActive(n"Locomotion", n"vault") {
+    return false;
+  };
+  if !scriptInterface.HasStatFlag(gamedataStatType.CanWeaponReloadWhileSliding) && stateContext.IsStateActive(n"Locomotion", n"slide") {
+    return false;
+  };
+  if MixedInputQuickMelee_IsFresh(scriptInterface.GetGame(), this.m_miqmPressFrame) {
+    return false;
+  };
+  if scriptInterface.IsActionJustPressed(n"RangedAttack") {
+    return true;
+  };
+  if Equals(weaponObject.GetWeaponRecord().ItemType().Type(), gamedataItemType.Wea_SniperRifle) && stateContext.IsStateActive(n"UpperBody", n"aimingState") {
+    return false;
+  };
+  return this.GetInStateTime() > this.GetStaticFloatParameterDefault("timeToAutoReload", 0.30);
+}
+
+// ---- Quick melee out of a running reload ----
+
+@addField(ReloadDecisions) private let m_miqmPressFrame: Uint64;
+
+// :1709. Vanilla only listens for Reload. Its OnDetach unregisters everything.
+@wrapMethod(ReloadDecisions)
+protected final func OnAttach(const stateContext: ref<StateContext>, const scriptInterface: ref<StateGameScriptInterface>) -> Void {
+  wrappedMethod(stateContext, scriptInterface);
+  scriptInterface.executionOwner.RegisterInputListener(this, n"QuickMelee");
+}
+
+// :1717. Vanilla enables the enter condition on any event, so QuickMelee stays
+// out of it.
+@wrapMethod(ReloadDecisions)
+protected cb func OnAction(action: ListenerAction, consumer: ListenerActionConsumer) -> Bool {
+  if Equals(ListenerAction.GetName(action), n"QuickMelee") {
+    if ListenerAction.IsButtonJustPressed(action) {
+      this.m_miqmPressFrame = GameInstance.GetFrameNumber(GetGameInstance());
+    };
+    return false;
+  };
+  return wrappedMethod(action, consumer);
+}
+
+// :1759. JustPressed swapped for the press recorded above.
+@replaceMethod(ReloadDecisions)
+protected final const func ExitCondition(const stateContext: ref<StateContext>, const scriptInterface: ref<StateGameScriptInterface>) -> Bool {
+  if this.IsReloadDurationComplete(stateContext, scriptInterface) {
+    if stateContext.GetBoolParameter(this.GetFinishedReload(), true) {
+      return true;
+    };
+  };
+  if stateContext.IsStateMachineActive(n"Consumable") || stateContext.IsStateMachineActive(n"CombatGadget") || stateContext.GetBoolParameter(n"UnequipToGadgetOrConsumable", true) {
+    return true;
+  };
+  if stateContext.GetBoolParameter(n"TryInterruptReload") && !this.IsReloadUninterruptible(stateContext, scriptInterface) {
+    return true;
+  };
+  if this.ShouldShoot(scriptInterface) && scriptInterface.IsActionJustPressed(n"RangedAttack") && Cast<Int32>(scriptInterface.GetStatsSystem().GetStatValue(Cast<StatsObjectID>(scriptInterface.ownerEntityID), gamedataStatType.ReloadAmount)) > 0 {
+    if !this.GetWeaponObject(scriptInterface).IsMagazineEmpty() && !this.IsReloadUninterruptible(stateContext, scriptInterface) {
+      return true;
+    };
+  };
+  if MixedInputQuickMelee_IsFresh(scriptInterface.GetGame(), this.m_miqmPressFrame) && this.CanQuickMelee(stateContext, scriptInterface) {
+    return true;
+  };
+  if !scriptInterface.HasStatFlag(gamedataStatType.CanWeaponReloadWhileVaulting) && stateContext.IsStateActive(n"Locomotion", n"vault") {
+    return true;
+  };
+  return false;
 }
 
 // ---- Valentino's Frenzy (dual pistols) ----
