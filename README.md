@@ -251,7 +251,7 @@ meant as examples of the script API.
 
 Check `<game>/red4ext/logs/mixedinputfix-*.log`:
 
-- startup: `MixedInputFix 1.1.0 active (mode:controller game:2.51 writer:on
+- startup: `MixedInputFix 1.2.0 active (mode:controller game:2.51 writer:on
   scriptKBM:on scriptPad:on scriptPS5:on latch:on+on)`; no new log file
   means RED4ext did not load the plugin (wrong game patch, see Install)
 - first gamepad input: `gamepad detected (device 5)` (5 = XInput; other pad
@@ -372,7 +372,7 @@ delete the marker afterwards. The offsets feed directly into
   - two new [optional mods](#optional-mods) built on it:
     MixedInputInhibitOnPhotoMode and MixedInputVehicleControllerFpsKbm.
 
-- Unreleased - game 2.51 support:
+- 1.2.0 - game 2.51 support:
   - the device writer is inlined in 2.51; it is now hooked as a block of
     code inside the device poller (checked byte by byte before patching);
   - script-API natives are registered without the SDK constructor 2.51

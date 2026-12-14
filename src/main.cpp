@@ -107,9 +107,9 @@ namespace
 // Version (single source for Query() and the startup banner)
 // ---------------------------------------------------------------------------
 constexpr std::uint8_t VerMajor = 1;
-constexpr std::uint16_t VerMinor = 1;
+constexpr std::uint16_t VerMinor = 2;
 constexpr std::uint32_t VerPatch = 0;
-constexpr const char* VersionStr = "1.1.0";
+constexpr const char* VersionStr = "1.2.0";
 
 // ---------------------------------------------------------------------------
 // Game binding: the one game build this DLL is made for.
