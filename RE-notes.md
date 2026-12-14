@@ -441,8 +441,10 @@ patches — but three things must be re-verified per patch:
    Current hashes: InkSystem instance = 2635337807, hint refresh = 4042789608,
    ProcessInputEvents = 673454961 (all also used by Codeware except the refresh,
    so the first two effectively cannot silently break), device writer =
-   3719303744 (v0.8; not used by other mods — if it vanishes, re-find via the
-   v0.7 watchpoint diag and grep the new offset in the JSON), PlayerLastUsedKBM
+   3719303744 (v0.8; 2.31/2.5 only — inlined since 2.51, which hooks the
+   block inside the device poller 2711228681 by signature; see "2.51 port".
+   If the signature stops matching, regenerate it from the new block and
+   check the frame/unwind layout again), PlayerLastUsedKBM
    handler = 1037639234 (v0.9; re-find via recipe 1 from the
    "PlayerLastUsedKBM" name string).
 2. **Struct offsets** (`kBindings` table in main.cpp, patch-fragile):
@@ -478,6 +480,85 @@ confirms `mov r12d,[rdi+0x1f8]; cmp r12d,1`. The three script thunks keep their
 `NINTENDO_TOUCH = 10` (EID_COUNT 11) — Switch 2 only, left outside the pad
 range. Fastest re-derivation: dumpfunc.py the *writer* — one function shows
 all four offsets.
+
+**2.51 port (2026-12-14, file version 3.0.88.65183): the writer was inlined.**
+Hash 3719303744 is gone from the address library and RED4ext terminates the
+game at load (the resolver dialog, before any fail-soft logic of ours runs).
+Six other hashes still resolve. The writer no longer exists as a function: the
+compiler inlined it into its only caller, the device poller
+(`0x14396d030`, hash **2711228681**, entry `mov r11,rsp; push rbx; sub
+rsp,70h`; `.pdata` splits it into many small shrink-wrapped chunks, so walk
+the contiguous ranges back to the real entry). The inlined block sits at
+poller+0x25c (`0x14396d28c..0x14396d3c7`), is instruction-for-instruction the
+2.5 writer, with unchanged offsets (`+0x210/+0x1F8/+0x300`, vfuncs
+`+0x230/+0x228`, `+0x310/+0x318`). It loads InkSystem from the singleton
+(`mov rbx,[rip+X]`) instead of taking `this`, is entered by `je` from
+`0x14396d147` and by fall-through from `0x14396d287`, and every exit goes to
+`0x14396d3c7` (only reached from the block). Found by scanning functions
+that touch `+0x300/+0x310/+0x318` and do two `+0x2xx` vcalls (one hit with a
+`[rcx+0x1f8]` store).
+
+Hook design (src/writer_inline.asm + InlineWriter section in main.cpp): Detours
+hooks at both ends of the block. Entry stub → `DeviceWriter_Detour`, then
+resume the poller at the exit trampoline: the block never runs in the
+poller's frame. The "original writer" (`MIF_RunInlineWriter`) builds a frame
+laid out exactly like the poller's at that point (`push rbx; sub rsp,70h`,
+saves rdi@60 r12@58 rsi@68 rbp@98 r15@40 r13@50 — read from the block's
+chained unwind info) and jumps into the block's entry trampoline. The exit
+stub recognises that frame by a cookie (`rsp ^ const` at `[rsp+28h]`, a slot
+neither the block nor the unwind data uses; block scratch is
+`[rsp+30h..40h)`), restores, and returns. Because the layouts match, the
+game's unwind data for the block describes the synthetic frame, and the
+stubs carry matching unwind codes of their own, so exception dispatch and
+crash-dump stack walks stay correct. With a callable "original" again, the
+disengaged per-frame PIE path works unchanged. Exit hook is attached before
+the entry hook (and detached after it): once the entry is live, every
+block run returns through the exit hook.
+
+Location is by signature, not offset: the 322-byte block plus the 7
+relocated exit bytes, wildcarding only the singleton rip displacement
+(verified separately against hash 2635337807) and call rel32s, searched in
+the first 0x800 bytes of the poller (exactly one match required). The
+signature contains all five binding displacements, so on an unlisted build a
+match counts as verification (Trusted, no sampling), and a mismatch disables
+the fix (nothing could be sampled without the writer). Volatile registers
+and flags are dead at both patch sites (the block overwrites them first; the
+exit's first instructions overwrite rax/rcx).
+
+Unchanged behaviour worth knowing: after the block the poller re-reads the
+field and, when it is not KBM, re-creates the `Wwise_Motion` (haptics)
+output for the device (PS5 = 9 takes a separate path). So while the field is
+pinned to a pad, every poller run (every device-change event, including
+suppressed ones) takes that branch. Presumably the same in earlier builds,
+where the poller continued the same way after the writer call returned. Not
+checked against 2.31/2.5 binaries, but tested in game 2026-12-14: no
+vibration cuts while moving the mouse during pad rumble.
+
+First in-game test of the port (2026-12-14, logs 22-17-52 and 22-22-56
+verbose): `offsets:2.51/exact writer:inline`, engagement on first pad input,
+510 + 768 suppressions, script-API mode switches (redscript and CET) engaging
+one frame later on the writer thread (i.e. the synthetic block run through
+`MIF_RunInlineWriter` and the exit hook works), `fallbackRestores=0`, clean
+exit with session summary.
+
+**2.51: script API natives (CGlobalFunction ctor inlined too).** The second
+load failure was SDK hash `CGlobalFunction_ctor` (0xFA6B24D0), used by
+`CGlobalFunction::Create`. Neither the psiberx fork nor WopsS SDK master has
+a fix (checked 2026-12-14). The game inlines the global-native constructor
+at each of its registration sites (15k calls to the base ctor), e.g.
+`0x1402b8f80`: `rtti::Function::Function(this, name, name, 3)` (hash
+3595897725, named in the address library), vtable `0x144416f90` (hash
+3637513294), `index = counter++ + 0xFF` (counter `0x144f41bc4`, hash
+4107604748), `table[index] = handler`, `[this+0xF0] = index`. The table
+matters: the interpreter (`0x14030c740`) checks `flags.isStatic` and reads
+static handlers from **OpcodeHandlers** (`0x144f41e30`, SDK hash) and member
+handlers from **CBaseFunction_Handlers** (`0x144f81e30`, as written by the
+still-hashed CClassFunction ctor). `CreateGlobalNative` in main.cpp repeats
+that sequence for game file version >= 3.0.88.65183 (older builds keep the
+SDK path). Two more SDK hashes are missing in 2.51 but unreachable from the
+plugin: `Memory_Vault_Free` (only in allocator vtables of stack-local
+allocators, never called) and `Memory_PoolStorage_OOM` (allocation failure
+only).
 
 ## Status 2026-07-19 (post 2h test) and the world-map hint issue
 

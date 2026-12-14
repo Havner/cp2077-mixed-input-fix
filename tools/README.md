@@ -39,6 +39,10 @@ pefile numpy`. All scripts assume the exe path configured at the top of
   unrelated classes; cross-check with dumpfunc.py/singleton loads, or prefer
   the plugin's opt-in hardware-watchpoint diag (README.md) which needs no
   guessing.
+- **mksig.py `0xSTART 0xEND`** — masked byte signature of a code range
+  (call rel32s and rip displacements wildcarded), in the string format of
+  main.cpp's `WriterSig_*` constants. Used for the 2.51 inlined writer block
+  (RE-notes.md, "2.51 port").
 - **logstats.py `<mixedinputfix-*.log>`** — summarize a plugin log:
   per-message counts, max counters, per-minute counter deltas. Written for
   the observer-mode crash-run analysis (RE-notes.md, "Freeze reproduction

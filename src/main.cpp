@@ -12,7 +12,9 @@
  *
  *  1. Writer suppression (the core fix): the ink UI device field
  *     [[InkSystem]+0x210]+0x1E0 has a single steady-state writer (InkSystem
- *     method, hash 3719303744). The hook derives the would-be value exactly
+ *     method, hash 3719303744; since 2.51 inlined into the device poller,
+ *     hash 2711228681, and hooked as a code block - see InlineWriter). The
+ *     hook derives the would-be value exactly
  *     like the writer does (provider vcall) and skips the writer entirely
  *     when it would switch the field off the pinned device: no field
  *     write, no listener broadcasts, no hint churn. This removes the per-
@@ -89,6 +91,19 @@
 #include <winver.h> // VS_FIXEDFILEINFO / GetFileVersionInfo (not pulled in by
                     // Windows.h under WIN32_LEAN_AND_MEAN)
 
+// Inlined-writer support (2.51+), src/writer_inline.asm. The stubs read these
+// pointers; all are set before the hooks that use them go live.
+extern "C"
+{
+void MIF_InlineWriterEntry();             // detour at the block entry
+void MIF_InlineWriterExit();              // detour at the block exit
+void MIF_RunInlineWriter(void* aInkSystem); // runs the original block once
+void MIF_WriterDetour(void* aInkSystem);  // defined below, called by the entry stub
+void* MIF_inkSystemPtr = nullptr;         // &InkSystem* (address-library global)
+void* MIF_blockTrampoline = nullptr;      // Detours trampoline of the block entry
+void* MIF_exitTrampoline = nullptr;       // Detours trampoline of the block exit
+}
+
 namespace
 {
 // ---------------------------------------------------------------------------
@@ -117,7 +132,8 @@ constexpr const char* VersionStr = "1.1.0";
 constexpr std::uint32_t InkSystemInstance_Hash = 2635337807u;    // &InkSystem*
 constexpr std::uint32_t HintRefresh_Hash = 4042789608u;          // 2.31: 0x1404a3090
 constexpr std::uint32_t ProcessInputEvents_Hash = 673454961u;    // 2.31: 0x14039bb18
-constexpr std::uint32_t DeviceWriter_Hash = 3719303744u;         // 2.31: 0x140269954
+constexpr std::uint32_t DeviceWriter_Hash = 3719303744u;         // 2.31: 0x140269954 (gone in 2.51)
+constexpr std::uint32_t DevicePoller_Hash = 2711228681u;         // 2.51: 0x14396d030 (writer inlined)
 constexpr std::uint32_t LastUsedKBMThunk_Hash = 1037639234u;     // 2.31: 0x1404d70e8
 constexpr std::uint32_t LastUsedPadThunk_Hash = 1291656829u;     // 2.31: 0x14188e878
 constexpr std::uint32_t LastUsedPS5PadThunk_Hash = 2647269205u;  // 2.31: 0x141cad8d0
@@ -130,15 +146,46 @@ struct GameBinding
     std::size_t hintDevice;         // manager -> input::EInputDevice
     std::size_t deviceProvider;     // InkSystem -> device state provider
     std::size_t vtblGetDeviceValue; // provider vfunc: current EInputDevice
+    // The device writer: either a function (writerSig == nullptr, writerHash
+    // is the writer itself) or a block inlined into the function writerHash
+    // names, located by writerSig (see InlineWriter below).
+    std::uint32_t writerHash;
+    const char* writerSig;
 };
+
+// 2.51: the writer block inlined into the device poller (poller+0x25c), plus
+// the first two instructions of the poller code it exits to (the last
+// InlineWriterExitLen bytes), which the exit hook relocates. Hex bytes, ?? =
+// wildcard: the rip displacement of the InkSystem singleton load (verified
+// separately) and the rel32 of every call. Everything else is exact,
+// including all five struct/vtable displacements this binding row lists -
+// so a match also proves the row's offsets for the running build.
+constexpr const char* WriterSig_2_51 =
+    "48 8B 1D ?? ?? ?? ?? 48 8B 8B 00 03 00 00 48 85 C9 0F 84 24 01 00 00 48 "
+    "8B 01 FF 90 30 02 00 00 48 8B 8B 10 02 00 00 48 8B E8 8B B9 F8 01 00 00 "
+    "48 8B 8B 00 03 00 00 48 8B 11 FF 92 28 02 00 00 8B F0 48 83 FD FF 0F 84 "
+    "EF 00 00 00 48 8B 83 10 03 00 00 48 3B E8 75 08 3B F7 0F 84 DB 00 00 00 "
+    "48 83 F8 FF 0F 84 94 00 00 00 48 8D 54 24 30 48 8B CB E8 ?? ?? ?? ?? 48 "
+    "8B 7C 24 30 48 85 FF 74 53 48 8B 07 48 8B CF FF 50 08 83 F8 01 74 45 48 "
+    "8B 07 48 8B CF FF 50 18 83 F8 01 77 37 48 8D 4C 24 30 C6 83 18 03 00 00 "
+    "01 E8 ?? ?? ?? ?? 84 C0 0F 84 85 00 00 00 48 8B 5C 24 30 48 85 DB 74 7B "
+    "48 8B 03 33 D2 48 8B CB FF 10 48 8B CB E8 ?? ?? ?? ?? EB 67 48 8D 4C 24 "
+    "30 E8 ?? ?? ?? ?? 84 C0 74 1C 48 8B 7C 24 30 48 85 FF 74 12 48 8B 07 33 "
+    "D2 48 8B CF FF 10 48 8B CF E8 ?? ?? ?? ?? 48 8D 4B 10 48 89 AB 10 03 00 "
+    "00 48 8B D5 C6 83 18 03 00 00 00 E8 ?? ?? ?? ?? 48 8B 8B 10 02 00 00 8B "
+    "91 F8 01 00 00 3B D6 74 12 89 B1 F8 01 00 00 44 8B C6 48 83 C1 30 E8 ?? "
+    "?? ?? ?? 49 8B 04 24 49 8B CC";
+constexpr std::size_t InlineWriterExitLen = 7; // mov rax,[r12]; mov rcx,r12
+constexpr std::size_t InlineWriterSearchLen = 0x800; // from the poller's entry
 
 // One row per supported build, newest LAST (the last row is also the fallback
 // for unlisted builds). Not constexpr: RED4EXT_V1_RUNTIME_VERSION_* expand to
 // CreateFileVer() calls, so this is dynamically initialised at DLL load, well
-// before Main() runs.
+// before Main() runs. (The SDK has no 2.51 constant yet.)
 const GameBinding kBindings[] = {
-    {RED4EXT_V1_RUNTIME_VERSION_2_31, "2.31", 0x210, 0x1E0, 0x300, 0x218},
-    {RED4EXT_V1_RUNTIME_VERSION_2_50, "2.5", 0x210, 0x1F8, 0x300, 0x228},
+    {RED4EXT_V1_RUNTIME_VERSION_2_31, "2.31", 0x210, 0x1E0, 0x300, 0x218, DeviceWriter_Hash, nullptr},
+    {RED4EXT_V1_RUNTIME_VERSION_2_50, "2.5", 0x210, 0x1F8, 0x300, 0x228, DeviceWriter_Hash, nullptr},
+    {RED4EXT_V1_FILEVER(3, 0, 88, 65183), "2.51", 0x210, 0x1F8, 0x300, 0x228, DevicePoller_Hash, WriterSig_2_51},
 };
 constexpr std::size_t BindingCount = sizeof(kBindings) / sizeof(kBindings[0]);
 
@@ -176,7 +223,8 @@ ProcessInputEvents_t g_pieOriginal = nullptr;
 void* g_pieTarget = nullptr;
 
 DeviceWriter_t g_writerOriginal = nullptr;
-void* g_writerTarget = nullptr;
+void* g_writerTarget = nullptr;     // writer function, or the inlined block's entry
+void* g_writerExitTarget = nullptr; // inlined block's exit (2.51+ only)
 
 NativeHandler_t g_lastKBMOriginal = nullptr;
 void* g_lastKBMTarget = nullptr;
@@ -672,7 +720,7 @@ void DeviceWriter_Detour(void* aInkSystem)
 {
     g_writerThread.store(GetCurrentThreadId(), std::memory_order_relaxed);
     const auto check = g_bindingCheck.load(std::memory_order_relaxed);
-    if (check == BindingCheck::Failed)
+    if (check == BindingCheck::Failed || !aInkSystem) // null: let the game do what it does
     {
         g_writerOriginal(aInkSystem); // offsets rejected: stay out of the way
         return;
@@ -748,6 +796,142 @@ void DeviceWriter_Detour(void* aInkSystem)
     }
 
     g_writerOriginal(aInkSystem);
+}
+
+// ---------------------------------------------------------------------------
+// Layer 1, 2.51+: the inlined writer.
+// 2.51 inlined the writer into its only caller, the device poller, so there is
+// no function to detour (and no address-library hash for it). The block is
+// found inside the poller by its byte signature and hooked at both ends (see
+// src/writer_inline.asm): the entry hook calls DeviceWriter_Detour, and
+// "running the original" executes the block in a frame shaped like the
+// poller's, returning through the exit hook. DeviceWriter_Detour - and the
+// ProcessInputEvents path that calls it while disengaged - work unchanged.
+// The signature pins every byte of the block except call targets, so a match
+// also proves the binding row's struct offsets for the running build.
+// ---------------------------------------------------------------------------
+int HexNibble(char aChar)
+{
+    if (aChar >= '0' && aChar <= '9')
+    {
+        return aChar - '0';
+    }
+    if (aChar >= 'A' && aChar <= 'F')
+    {
+        return aChar - 'A' + 10;
+    }
+    return -1;
+}
+
+// "48 8B ?? ..." -> bytes + mask (false = wildcard). Returns the length, or 0
+// for a malformed signature (a build-time mistake, so no partial results).
+std::size_t ParseSignature(const char* aSig, std::uint8_t* aBytes, bool* aMask, std::size_t aCap)
+{
+    std::size_t len = 0;
+    for (const char* p = aSig; *p;)
+    {
+        if (*p == ' ')
+        {
+            ++p;
+            continue;
+        }
+        if (len == aCap || !p[1])
+        {
+            return 0;
+        }
+        if (p[0] == '?' && p[1] == '?')
+        {
+            aMask[len] = false;
+            aBytes[len++] = 0;
+        }
+        else
+        {
+            const int hi = HexNibble(p[0]);
+            const int lo = HexNibble(p[1]);
+            if (hi < 0 || lo < 0)
+            {
+                return 0;
+            }
+            aMask[len] = true;
+            aBytes[len++] = static_cast<std::uint8_t>(hi << 4 | lo);
+        }
+        p += 2;
+    }
+    return len;
+}
+
+bool AttachInlineWriter(const GameBinding& aBinding)
+{
+    constexpr std::size_t SigCap = 512;
+    std::uint8_t sig[SigCap];
+    bool mask[SigCap];
+    const auto sigLen = ParseSignature(aBinding.writerSig, sig, mask, SigCap);
+    if (sigLen <= InlineWriterExitLen + 7)
+    {
+        g_sdk->logger->ErrorF(g_handle, "device writer: malformed %s signature", aBinding.label);
+        return false;
+    }
+
+    // Resolve() terminates the game with a RED4ext error if the hash is gone.
+    const auto* poller = reinterpret_cast<const std::uint8_t*>(RED4ext::UniversalRelocBase::Resolve(aBinding.writerHash));
+    const std::uint8_t* block = nullptr;
+    int matches = 0;
+    for (std::size_t off = 0; off + sigLen <= InlineWriterSearchLen; ++off)
+    {
+        std::size_t i = 0;
+        while (i < sigLen && (!mask[i] || poller[off + i] == sig[i]))
+        {
+            ++i;
+        }
+        if (i == sigLen)
+        {
+            block = poller + off;
+            ++matches;
+        }
+    }
+    if (matches != 1)
+    {
+        g_sdk->logger->WarnF(g_handle,
+                             "device writer: %d matches of the %s inlined-writer signature in the poller - the game "
+                             "code changed; writer hook not attached",
+                             matches, aBinding.label);
+        return false;
+    }
+
+    // The block's first instruction loads the InkSystem singleton
+    // (mov rbx,[rip+disp32]); it must be the one the address library names.
+    std::int32_t disp = 0;
+    std::memcpy(&disp, block + 3, sizeof(disp));
+    if (block + 7 + disp != reinterpret_cast<const std::uint8_t*>(g_inkSystemPtr))
+    {
+        g_sdk->logger->WarnF(g_handle, "device writer: inlined block does not load the InkSystem singleton - writer "
+                                       "hook not attached");
+        return false;
+    }
+
+    auto* entry = const_cast<std::uint8_t*>(block);
+    auto* exit = const_cast<std::uint8_t*>(block + sigLen - InlineWriterExitLen);
+    MIF_inkSystemPtr = g_inkSystemPtr;
+
+    // Exit first: once the entry hook is live, every run of the block returns
+    // through the exit hook. Detach order on unload is the reverse.
+    if (!g_sdk->hooking->Attach(g_handle, exit, reinterpret_cast<void*>(&MIF_InlineWriterExit), &MIF_exitTrampoline))
+    {
+        g_sdk->logger->ErrorF(g_handle, "failed to attach device writer exit hook at %p", exit);
+        return false;
+    }
+    g_writerOriginal = &MIF_RunInlineWriter;
+    if (!g_sdk->hooking->Attach(g_handle, entry, reinterpret_cast<void*>(&MIF_InlineWriterEntry),
+                                &MIF_blockTrampoline))
+    {
+        g_sdk->logger->ErrorF(g_handle, "failed to attach device writer entry hook at %p", entry);
+        g_sdk->hooking->Detach(g_handle, exit);
+        g_writerOriginal = nullptr;
+        return false;
+    }
+    g_writerTarget = entry;
+    g_writerExitTarget = exit;
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -1000,24 +1184,76 @@ void Api_ResetMode(RED4ext::IScriptable* aContext, RED4ext::CStackFrame* aFrame,
     }
 }
 
+// Global native construction. Up to 2.5 the SDK's CGlobalFunction::Create
+// calls the game's CGlobalFunction constructor; 2.51 inlined that constructor
+// into every registration site, so its address-library hash (0xFA6B24D0) is
+// gone and resolving it terminates the game. From 2.51 on we do what the
+// inlined code does (RE-notes.md, "2.51: script API natives"): construct
+// rtti::Function, set the CGlobalFunction vtable, take the next registration
+// index from the game's counter (+0xFF: below are the opcodes) and store the
+// handler in the opcode handler table, which the interpreter uses for static
+// functions. Every piece resolves through the address library.
+constexpr std::uint32_t RttiFunctionCtor_Hash = 3595897725u;   // rtti::Function::Function (named)
+constexpr std::uint32_t GlobalFunctionVtbl_Hash = 3637513294u; // CGlobalFunction vtable (2.51: 0x144416f90)
+constexpr std::uint32_t NativeRegCounter_Hash = 4107604748u;   // registration counter (2.51: 0x144f41bc4)
+constexpr std::uint32_t NativeRegIndexBase = 0xFF;
+
+bool UseInlinedGlobalCtor()
+{
+    // Unknown version: assume the newest layout, like the offset fallback.
+    RED4ext::v1::FileVer ver{};
+    return !GetGameFileVersion(ver) || ver >= RED4EXT_V1_FILEVER(3, 0, 88, 65183);
+}
+
+template<typename T>
+RED4ext::CGlobalFunction* CreateGlobalNative(const char* aName, RED4ext::ScriptingFunction_t<T> aHandler)
+{
+    if (!UseInlinedGlobalCtor())
+    {
+        return RED4ext::CGlobalFunction::Create(aName, aName, aHandler);
+    }
+
+    RED4ext::Memory::RTTIFunctionAllocator allocator;
+    auto* func = allocator.Alloc<RED4ext::CGlobalFunction>();
+    if (!func)
+    {
+        return nullptr;
+    }
+
+    using Ctor_t = void (*)(RED4ext::CBaseFunction*, RED4ext::CName, RED4ext::CName, std::uint32_t);
+    static const auto ctor = reinterpret_cast<Ctor_t>(RED4ext::UniversalRelocBase::Resolve(RttiFunctionCtor_Hash));
+    static const auto vtbl = reinterpret_cast<void*>(RED4ext::UniversalRelocBase::Resolve(GlobalFunctionVtbl_Hash));
+    static const auto counter =
+        reinterpret_cast<std::uint32_t*>(RED4ext::UniversalRelocBase::Resolve(NativeRegCounter_Hash));
+    static const auto handlers = reinterpret_cast<void**>(
+        RED4ext::UniversalRelocBase::Resolve(RED4ext::Detail::AddressHashes::OpcodeHandlers));
+
+    const auto name = RED4ext::CNamePool::Add(aName);
+    ctor(func, name, name, 0b11); // isNative | isStatic, as the game's own globals
+    *reinterpret_cast<void**>(func) = vtbl;
+    const auto index = (*counter)++ + NativeRegIndexBase; // registration runs on one thread, as in the game
+    handlers[index] = reinterpret_cast<void*>(aHandler);
+    func->regIndex = index;
+    return func;
+}
+
 void RegisterScriptApi()
 {
     auto* rtti = RED4ext::CRTTISystem::Get();
     const RED4ext::CBaseFunction::Flags flags = {.isNative = true, .isStatic = true};
 
-    auto* setMode = RED4ext::CGlobalFunction::Create("MixedInputFix_SetMode", "MixedInputFix_SetMode", &Api_SetMode);
+    auto* setMode = CreateGlobalNative("MixedInputFix_SetMode", &Api_SetMode);
     setMode->flags = flags;
     setMode->AddParam("Int32", "mode");
     setMode->SetReturnType("Bool");
     rtti->RegisterFunction(setMode);
 
-    auto* getMode = RED4ext::CGlobalFunction::Create("MixedInputFix_GetMode", "MixedInputFix_GetMode", &Api_GetMode);
+    auto* getMode = CreateGlobalNative("MixedInputFix_GetMode", &Api_GetMode);
     getMode->flags = flags;
     getMode->SetReturnType("Int32");
     rtti->RegisterFunction(getMode);
 
-    auto* resetMode =
-        RED4ext::CGlobalFunction::Create("MixedInputFix_ResetMode", "MixedInputFix_ResetMode", &Api_ResetMode);
+    auto* resetMode = CreateGlobalNative("MixedInputFix_ResetMode", &Api_ResetMode);
     resetMode->flags = flags;
     resetMode->SetReturnType("Bool");
     rtti->RegisterFunction(resetMode);
@@ -1040,6 +1276,16 @@ void* AttachHook(std::uint32_t aHash, void* aDetour, void** aOriginalOut, const 
     return target;
 }
 } // namespace
+
+// Called by MIF_InlineWriterEntry in place of the inlined writer block.
+extern "C" void MIF_WriterDetour(void* aInkSystem)
+{
+    if (!MIF_blockTrampoline)
+    {
+        return; // entry hook went live before Attach() reported the trampoline: skip one run
+    }
+    DeviceWriter_Detour(aInkSystem);
+}
 
 RED4EXT_C_EXPORT bool RED4EXT_CALL Main(RED4ext::v1::PluginHandle aHandle, RED4ext::v1::EMainReason aReason,
                                         const RED4ext::v1::Sdk* aSdk)
@@ -1150,8 +1396,32 @@ RED4EXT_C_EXPORT bool RED4EXT_CALL Main(RED4ext::v1::PluginHandle aHandle, RED4e
 
         g_inkSystemPtr = reinterpret_cast<void**>(RED4ext::UniversalRelocBase::Resolve(InkSystemInstance_Hash));
 
-        g_writerTarget = AttachHook(DeviceWriter_Hash, reinterpret_cast<void*>(&DeviceWriter_Detour),
-                                    reinterpret_cast<void**>(&g_writerOriginal), "device writer");
+        if (g_binding->writerSig)
+        {
+            // Inlined writer: the signature match proves the row's offsets
+            // (they are all encoded in the matched block), so a fallback row
+            // needs no runtime sampling. Without a match there is nothing to
+            // sample with either, so a fallback row is rejected outright.
+            if (AttachInlineWriter(*g_binding))
+            {
+                if (!g_bindingExact)
+                {
+                    g_bindingCheck.store(BindingCheck::Trusted);
+                    aSdk->logger->InfoF(aHandle, "fallback offsets verified by the %s writer code signature - fix "
+                                                 "engaged",
+                                        g_binding->label);
+                }
+            }
+            else if (!g_bindingExact)
+            {
+                g_bindingCheck.store(BindingCheck::Failed);
+            }
+        }
+        else
+        {
+            g_writerTarget = AttachHook(g_binding->writerHash, reinterpret_cast<void*>(&DeviceWriter_Detour),
+                                        reinterpret_cast<void**>(&g_writerOriginal), "device writer");
+        }
         g_lastKBMTarget = AttachHook(LastUsedKBMThunk_Hash, reinterpret_cast<void*>(&LastUsedKBM_Detour),
                                      reinterpret_cast<void**>(&g_lastKBMOriginal), "PlayerLastUsedKBM");
         g_lastPadTarget = AttachHook(LastUsedPadThunk_Hash, reinterpret_cast<void*>(&LastUsedPad_Detour),
@@ -1174,31 +1444,46 @@ RED4EXT_C_EXPORT bool RED4EXT_CALL Main(RED4ext::v1::PluginHandle aHandle, RED4e
                             "scriptPad:%s scriptPS5:%s latch:%s+%s%s)",
                             VersionStr, ModeName(g_cfgMode), gameVerStr,
                             g_binding->label, g_bindingExact ? "exact" : "fallback",
-                            g_writerTarget ? "on" : "OFF", g_lastKBMTarget ? "on" : "OFF",
+                            !g_writerTarget ? "OFF" : g_writerExitTarget ? "inline" : "on",
+                            g_lastKBMTarget ? "on" : "OFF",
                             g_lastPadTarget ? "on" : "OFF", g_lastPS5PadTarget ? "on" : "OFF",
                             g_refreshTarget ? "on" : "OFF", g_pieTarget ? "on" : "OFF",
                             g_cfgVerbose ? " verbose" : "");
         if (!g_bindingExact)
         {
-            aSdk->logger->WarnF(aHandle,
-                                "game build %s is not in the offset table - trying the newest known offsets (%s) "
-                                "and verifying them over the first %d device updates; nothing is suppressed or "
-                                "written until they check out",
-                                gameVerStr, g_binding->label, BindingSamplesNeeded);
+            const auto check = g_bindingCheck.load();
+            if (check == BindingCheck::Sampling)
+            {
+                aSdk->logger->WarnF(aHandle,
+                                    "game build %s is not in the offset table - trying the newest known offsets (%s) "
+                                    "and verifying them over the first %d device updates; nothing is suppressed or "
+                                    "written until they check out",
+                                    gameVerStr, g_binding->label, BindingSamplesNeeded);
+            }
+            else if (check == BindingCheck::Failed)
+            {
+                aSdk->logger->WarnF(aHandle,
+                                    "game build %s is not in the offset table and its writer code does not match "
+                                    "the newest known build (%s) - the fix stays DISABLED for safety (game runs "
+                                    "vanilla). Check for a MixedInputFix update built for this game version.",
+                                    gameVerStr, g_binding->label);
+            }
         }
         if (g_cfgVerbose)
         {
-            aSdk->logger->InfoF(aHandle, "targets: writer=%p lastKBM=%p lastPad=%p lastPS5=%p refresh=%p pie=%p "
-                                         "inkSystemPtr=%p",
-                                g_writerTarget, g_lastKBMTarget, g_lastPadTarget, g_lastPS5PadTarget,
-                                g_refreshTarget, g_pieTarget, g_inkSystemPtr);
+            aSdk->logger->InfoF(aHandle, "targets: writer=%p writerExit=%p lastKBM=%p lastPad=%p lastPS5=%p "
+                                         "refresh=%p pie=%p inkSystemPtr=%p",
+                                g_writerTarget, g_writerExitTarget, g_lastKBMTarget, g_lastPadTarget,
+                                g_lastPS5PadTarget, g_refreshTarget, g_pieTarget, g_inkSystemPtr);
         }
         break;
     }
     case RED4ext::v1::EMainReason::Unload:
     {
-        for (void* target : {g_refreshTarget, g_pieTarget, g_writerTarget, g_lastKBMTarget, g_lastPadTarget,
-                             g_lastPS5PadTarget})
+        // The inlined writer's exit hook must outlive its entry hook (see
+        // AttachInlineWriter), hence after g_writerTarget.
+        for (void* target : {g_refreshTarget, g_pieTarget, g_writerTarget, g_writerExitTarget, g_lastKBMTarget,
+                             g_lastPadTarget, g_lastPS5PadTarget})
         {
             if (target)
             {
