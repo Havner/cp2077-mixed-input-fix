@@ -433,41 +433,50 @@ issue with dual-device input rather than something these script changes cause.
 
 ## Porting to a new game patch
 
-The plugin resolves functions via RED4ext address-library hashes, which survive
-patches — but three things must be re-verified per patch:
+Since 2026-12-14 the plugin supports exactly one game build per release
+(decision after the 2.51 port: every patch so far needed real porting work,
+and the old per-version table + runtime offset sampling never saved one).
+`Query()` declares the exact exe file version (`MIF_GAME_FILEVER`), so RED4ext
+skips the plugin on any other build. Everything build-specific is in the
+"Game binding" section at the top of `src/main.cpp`. Per patch:
 
-1. **Hashes still resolve**: RED4ext terminates with a clear error naming the
-   hash if an entry is missing from the new `cyberpunk2077_addresses.json`.
-   Current hashes: InkSystem instance = 2635337807, hint refresh = 4042789608,
-   ProcessInputEvents = 673454961 (all also used by Codeware except the refresh,
-   so the first two effectively cannot silently break), device writer =
-   3719303744 (v0.8; 2.31/2.5 only — inlined since 2.51, which hooks the
-   block inside the device poller 2711228681 by signature; see "2.51 port".
-   If the signature stops matching, regenerate it from the new block and
-   check the frame/unwind layout again), PlayerLastUsedKBM
-   handler = 1037639234 (v0.9; re-find via recipe 1 from the
-   "PlayerLastUsedKBM" name string).
-2. **Struct offsets** (`kBindings` table in main.cpp, patch-fragile):
-   - `InkSystem + 0x210` -> hint/input manager pointer
-   - `manager + 0x1E0` -> uint32 input::EInputDevice (KBD_MOUSE=1, pads 2..9)
-   - `InkSystem + 0x300` -> device state provider; `vtbl + 0x218` -> value
-     getter (re-derive from the writer function's prologue: the two vcalls
-     before the edge-detection compares)
-   Re-derive: update exe path in `tools/cp77.py`, resolve the refresh function's
-   new VA from the JSON (hash 4042789608 -> offset), disassemble its first ~30
-   instructions (`tools/` + recipe 1 in its README.md if the hash vanished) and
-   read the two displacements from the singleton-load / manager-load / field-load
-   sequence (`mov rcx,[rip+X]; mov rdi,[rcx+OFF1]; mov r12d,[rdi+OFF2]; cmp r12d,1`).
-   Then add a `kBindings` row for the new build, keyed on the executable's file
-   version (same value as RED4ext's `RED4EXT_V1_RUNTIME_VERSION_*` constants).
-   The hashes are shared across builds, so a row is just the four offsets.
-   Until that row exists the plugin runs the newest known offsets in fallback
-   mode and verifies them against the running game, disabling the
-   offset-dependent layers if they do not check out — so an un-ported hotfix
-   degrades rather than writing to a wrong address.
-3. **Enum values**: input::EInputDevice from RED4ext.SDK
-   `Scripting/Natives/Generated/input/EInputDevice.hpp` (KBD_MOUSE=1 since
-   forever; EID_COUNT bound used for the sanity filter).
+1. **Update the RED4ext.SDK submodule and the exe path** in `tools/cp77.py`.
+2. **Hashes still resolve** (check with a Python lookup in
+   `cyberpunk2077_addresses.json`; Select-String on the 134 MB file is far
+   too slow). A missing hash means RED4ext's resolver dialog and a dead game.
+   Current: InkSystem instance 2635337807, hint refresh 4042789608,
+   ProcessInputEvents 673454961, device poller 2711228681, PlayerLastUsed
+   KBM/Pad/PS5Pad handlers 1037639234/1291656829/2647269205 (re-find via
+   recipe 1 from the name strings), plus the script-API construction hashes
+   (rtti::Function ctor 3595897725, CGlobalFunction vtable 3637513294,
+   registration counter 4107604748, SDK OpcodeHandlers). **Also check every
+   SDK hash compiled into the DLL** (scan the DLL for the values in the SDK's
+   `Detail/AddressHashes.hpp`): 2.51 broke `CGlobalFunction_ctor` that way.
+3. **The writer**: dumpfunc.py the poller (or, if it vanished, find the code
+   that stores `[mgr+field]` after two provider vcalls — see "2.51 port").
+   If it is a function again, a plain detour is simpler than the block hook.
+   If still inlined: new `WriterBlock_Off`, regenerate `WriterSig` with
+   `tools/mksig.py` (block + the 2 exit instructions, ≥5 bytes), re-check that
+   nothing branches into the overwritten bytes, that volatile registers are
+   dead at both sites, and that the frame layout (`.pdata` unwind codes)
+   still matches `writer_inline.asm`.
+4. **Struct offsets** (all visible in the writer block): `InkSystem+0x210` ->
+   manager, `manager+0x1F8` -> the field (input::EInputDevice, KBD_MOUSE=1,
+   pads 2..9), `InkSystem+0x300` -> device provider, `vtbl+0x228` -> value
+   getter. Cross-check the field with the hint refresh
+   (`mov r12d,[rdi+OFF]; cmp r12d,1`).
+5. **Enum values**: input::EInputDevice from RED4ext.SDK
+   `Scripting/Natives/Generated/input/EInputDevice.hpp`.
+6. **Bump `MIF_GAME_FILEVER` and `GameLabel`**, rebuild, test in game
+   (verbose log: banner, suppressions, a script-API mode switch, clean exit
+   summary).
+
+The `.diag` watchpoint (README) finds the field's writer RIPs when static
+analysis gets stuck.
+
+(The entries below are the historical record; until 2026-12-14 the plugin
+had a per-version `kBindings` table with a sampled fallback for unknown
+builds.)
 
 **2.5 port (2026-10-26, file version 3.0.88.46235).** All seven hashes still
 resolved; the 2.31 offsets failed fallback verification (0/10 in range). The

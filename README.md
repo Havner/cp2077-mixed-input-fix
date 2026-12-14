@@ -41,19 +41,18 @@ The `scripts/` folder holds the [script API](#script-api) declarations and
 needs [redscript](https://github.com/jac3km4/redscript); without redscript the
 fix itself works the same, only the API is unavailable.
 
-Built and tested on game versions 2.31 and 2.5 (GOG). Expected to work on
-Steam and Epic builds of the same patches: all code addresses resolve through
-the game's address library at runtime.
+Each release is built for one game patch: this one for 2.51 (tested on GOG).
+It is expected to work on the Steam and Epic builds of the same patch, since
+all code addresses resolve through the game's address library at runtime.
+For older patches, use the matching older release (2.5: MixedInputFix 1.1.0).
 
-Code addresses are patch-stable, struct offsets are not, so the plugin reads
-the game executable's file version at startup and picks its offsets from a
-per-build table. On a build it does not know, it falls back to the newest
-offsets it has and verifies them against the running game before changing
-anything - most hotfixes do not move these structs, so this usually just
-works. If verification fails, the offset-dependent layers stay disabled and
-the log says so, rather than writing to a wrong address. A code address that
-cannot be resolved at all still fails loudly at startup, with a RED4ext error
-naming the hash.
+The plugin declares that exact game build to RED4ext, so on any other build
+(including a new patch or hotfix) RED4ext does not load it: the game runs
+vanilla and the RED4ext log names MixedInputFix as incompatible, until an
+updated release is out. Every game patch so far needed real porting work,
+so the plugin does not guess. Before patching game code it also checks that
+the code is exactly what it expects, and leaves that part out (and logs it)
+if not.
 
 ## Config
 
@@ -252,11 +251,9 @@ meant as examples of the script API.
 
 Check `<game>/red4ext/logs/mixedinputfix-*.log`:
 
-- startup: `MixedInputFix 1.1.0 active (mode:controller game:3.0.88.46235
-  offsets:2.5/exact writer:on scriptKBM:on scriptPad:on scriptPS5:on
-  latch:on+on)` - `offsets:<patch>/exact` means the plugin recognises this
-  game build; `/fallback` means it is running on an unlisted one and is
-  verifying the offsets it guessed (see Install)
+- startup: `MixedInputFix 1.1.0 active (mode:controller game:2.51 writer:on
+  scriptKBM:on scriptPad:on scriptPS5:on latch:on+on)`; no new log file
+  means RED4ext did not load the plugin (wrong game patch, see Install)
 - first gamepad input: `gamepad detected (device 5)` (5 = XInput; other pad
   types 2..9), and in controller mode `controller mode engaged: UI device
   locked to gamepad (device 5)`
@@ -288,15 +285,18 @@ address-library hashes (full reverse-engineering record with the derivations,
 evidence and failed approaches: [RE-notes.md](RE-notes.md)):
 
 1. **Writer suppression** (the core fix). The ink UI resolves all button-hint
-   icons from a single device field (`[[InkSystem]+0x210]+0x1F8` in 2.5,
-   `input::EInputDevice`). That field has exactly one steady-state writer, an
-   InkSystem method that reads the current device and, on change, rewrites
-   the field and broadcasts device-change notifications - the flicker, and
-   the per-event UI churn whose accumulation causes the freeze (reproduced
-   and measured, see RE-notes). The plugin hooks the writer, derives the
+   icons from a single device field (`[[InkSystem]+0x210]+0x1F8`,
+   `input::EInputDevice`). That field has exactly one steady-state writer:
+   code that reads the current device and, on change, rewrites the field
+   and broadcasts device-change notifications - the flicker, and the
+   per-event UI churn whose accumulation causes the freeze (reproduced and
+   measured, see RE-notes). The plugin hooks the writer, derives the
    would-be value the same way the writer does, and skips it entirely when
    it would switch away from the pinned device: no write, no broadcasts, no
-   churn.
+   churn. Up to 2.5 the writer was a function of its own; since 2.51 the
+   compiler has inlined it into the device poller, so the plugin hooks that
+   block of code at both ends (`src/writer_inline.asm`) and runs it as if it
+   were still a function.
 2. **Script-side stickiness.** Game scripts read the device through the
    natives `PlayerLastUsedKBM/Pad/PS5Pad` (a separate mechanism - it drives
    the contextual HUD hint *layouts*, popup layouts etc.). All script calls
@@ -311,7 +311,7 @@ evidence and failed approaches: [RE-notes.md](RE-notes.md)):
 
 | hook | addr-lib hash | purpose |
 |------|---------------|---------|
-| device writer (InkSystem method) | 3719303744 | core fix: suppress switches off the pinned device |
+| device poller (contains the inlined writer, hooked at +0x25c) | 2711228681 | core fix: suppress switches off the pinned device |
 | `PlayerLastUsedKBM` native handler | 1037639234 | script-side device answer |
 | `PlayerLastUsedPad` native handler | 1291656829 | script-side device answer |
 | `PlayerLastUsedPS5Pad` native handler | 2647269205 | script-side device answer (DualSense detection) |
@@ -319,12 +319,14 @@ evidence and failed approaches: [RE-notes.md](RE-notes.md)):
 | `inkSystem::ProcessInputEvents` | 673454961 | fallback latch, once per UI input pump |
 | InkSystem instance pointer | 2635337807 | (data, not a hook) |
 
-The hashes survive game patches; the four struct offsets involved
-(2.5: `0x210`/`0x1F8`/`0x300`/vtbl `0x228`; 2.31 had `0x1E0` and `0x218`
-for the second and fourth) are per-patch and may need
-re-derivation - the procedure is documented in RE-notes.md ("Porting to a
-new game patch") and the `tools/` directory contains the analysis scripts
-that make it a ~10 minute job.
+The script API's three natives are registered by repeating what the game's
+own (inlined) registration code does, because the SDK's
+`CGlobalFunction::Create` depends on a constructor that 2.51 no longer has
+as a function.
+
+Every patch so far changed something: struct offsets (2.5), dropped hashes
+for inlined code (2.51). Porting is documented in RE-notes.md ("Porting to a
+new game patch"), and the `tools/` directory contains the analysis scripts.
 
 ## Writer diagnostic (opt-in, for porting)
 
@@ -369,6 +371,15 @@ delete the marker afterwards. The offsets feed directly into
     runtime, and a new `inhibited` mode;
   - two new [optional mods](#optional-mods) built on it:
     MixedInputInhibitOnPhotoMode and MixedInputVehicleControllerFpsKbm.
+
+- Unreleased - game 2.51 support:
+  - the device writer is inlined in 2.51; it is now hooked as a block of
+    code inside the device poller (checked byte by byte before patching);
+  - script-API natives are registered without the SDK constructor 2.51
+    dropped;
+  - one game build per release: the plugin declares its exact build to
+    RED4ext and the per-version offset table and runtime offset
+    verification are gone. Use 1.1.0 for game 2.5.
 
 ## License
 
