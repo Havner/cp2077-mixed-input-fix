@@ -14,11 +14,12 @@
 // against the game's input config:
 //
 //   * Map still works on hold, because OpenMapMenu is the one action with a
-//     <hold timeout="0.4"> declaration (r6/config/inputContexts.xml:1436) and
-//     the one that lists BUTTON_HOLD_COMPLETE in its acceptedEvents.
+//     <hold timeout="0.4"> declaration (r6/config/inputContexts.xml, line 1659
+//     in 2.51) and the one that lists BUTTON_HOLD_COMPLETE in its
+//     acceptedEvents.
 //   * Journal / perks / crafting / inventory die completely - tap AND hold -
-//     because they accept only BUTTON_PRESSED and BUTTON_RELEASED, so their
-//     hold branch can never fire. Vanilla hides this: PlayerLastUsedKBM()
+//     because without a <hold> declaration they never get HOLD_COMPLETE, so
+//     their hold branch can never fire. Vanilla hides this: PlayerLastUsedKBM()
 //     turns true the moment you touch a key, so the released branch covers it.
 //
 // Why the map needs special handling. r6/config/inputUserMappings.xml binds

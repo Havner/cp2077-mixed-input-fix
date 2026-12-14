@@ -54,7 +54,8 @@
 //
 // Not inert without MixedInputFix's pin: with the Alternative layout, dodge
 // and toggle crouch act on press for everyone. Replaced methods must be
-// re-checked against the game scripts on every patch (bodies are game 2.5).
+// re-checked against the game scripts on every patch (bodies are game 2.5,
+// unchanged in 2.51).
 //
 // Install: r6/scripts/MixedInputCrouchDodgeWorkaround/MixedInputCrouchDodgeWorkaround.reds
 //          r6/input/MixedInputCrouchDodgeWorkaround.xml

@@ -66,7 +66,8 @@
 //
 // Not inert without MixedInputFix's pin: quick melee acts on press for
 // everyone, in every layout and on the keyboard. The replaced methods must be
-// re-checked against the game scripts on every patch (bodies are game 2.5).
+// re-checked against the game scripts on every patch (bodies are game 2.5,
+// unchanged in 2.51).
 //
 // Install: r6/scripts/MixedInputQuickMeleeWorkaround/MixedInputQuickMeleeWorkaround.reds
 //          r6/input/MixedInputQuickMeleeWorkaround.xml, copied from
